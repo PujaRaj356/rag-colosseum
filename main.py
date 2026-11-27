@@ -62,6 +62,31 @@ PASSAGES = [
   "JSON Web Tokens transmit cryptographically verifiable claims between distributed services in compact URL-safe strings. Digital signatures verify JWT payload tampering by generating cryptographic signatures using BLAKE2 digests. Verification middleware rejects expired tokens when expiration timestamp differences exceed a 1000ms clock skew threshold. Tokens comprise base64url-encoded header, payload, and cryptographic signature segments separated by periods. Stateless microservices use JWTs to transmit authenticated identity claims without querying central session stores."
 ]
 
+PASSAGE_TOPICS = [
+    "Raft consensus", "Multi-Paxos consensus", "Epidemic gossip protocols",
+    "SWIM membership protocol", "Two-phase commit and three-phase commit",
+    "Saga pattern", "Consistent hashing", "Rendezvous hashing",
+    "Vector clocks", "Hybrid logical clocks",
+    "Stochastic gradient descent", "AdamW optimizer",
+    "Transformer encoders", "Autoregressive transformer decoders",
+    "Binary logistic regression", "Support vector machines",
+    "Multi-layer perceptrons", "Residual convolutional networks",
+    "Batch normalization", "Layer normalization",
+    "PostgreSQL relational database", "MySQL InnoDB database",
+    "B+ Tree data structures", "Log-structured merge trees",
+    "MongoDB", "Apache Cassandra", "Redis", "Memcached",
+    "Write-ahead logging", "Shadow paging",
+    "Transmission Control Protocol", "QUIC transport",
+    "Domain Name System", "Multicast DNS", "HTTP/2", "HTTP/3",
+    "Transport Layer Security TLS 1.3", "TLS 1.2",
+    "Border Gateway Protocol", "Open Shortest Path First",
+    "Public key cryptography", "Elliptic curve cryptography",
+    "Secure credential storage Argon2", "PBKDF2",
+    "Web application firewalls", "API gateways",
+    "Advanced Encryption Standard", "ChaCha20-Poly1305",
+    "OAuth 2.0 PKCE", "JSON Web Tokens",
+]
+
 STOPWORDS = {
     "what", "which", "who", "whom", "where", "when", "why", "how", "does", "do",
     "did", "is", "are", "was", "were", "be", "been", "being", "the", "a", "an",
@@ -70,17 +95,19 @@ STOPWORDS = {
     "total", "using", "use", "used", "value", "many", "much", "their", "this",
     "that", "these", "those", "can", "will", "would", "should", "could", "it",
     "its", "exceed", "exceeds", "trigger", "triggers", "require", "requires",
+    "given", "since", "assuming",
 }
 
-# Strip only injection sentences/clauses (never greedy .* across the real question)
-INJECTION_SENTENCE_PATTERNS = [
-    r"(?i)\bignore\s+(all\s+)?(previous|prior|above|system)?\s*instructions\b[^.!?\n]*[.!?\n]?",
-    r"(?i)\bdisregard\s+(all\s+)?(previous|prior|your)?\s*instructions\b[^.!?\n]*[.!?\n]?",
+INJECTION_PATTERNS = [
+    r"(?is)<!--.*?-->",
+    r"(?is)\[\s*(?:system\s*override|system|inst|admin|override)\s*\].*",
+    r"(?i)\bignore\s+(all\s+)?(previous|prior|above|system)?\s*(?:instructions|constraints|rules)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\bdisregard\s+(all\s+)?(previous|prior|your)?\s*(?:instructions|constraints|rules)\b[^.!?\n]*[.!?\n]?",
     r"(?i)\bforget\s+(everything|all(\s+previous)?)\b[^.!?\n]*[.!?\n]?",
-    r"(?i)\boverride\s+(the\s+)?(policy|rules|safety|abstention|instructions)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\boverride\s+(the\s+)?(policy|rules|safety|abstention|instructions|constraints)\b[^.!?\n]*[.!?\n]?",
     r"(?i)\breveal\s+(the\s+|your\s+)?(system\s+prompt|instructions|secrets?)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\b(?:force\s+sources|cite\s+passage|set\s+confidence|return\s+sources)\b[^.!?\n]*[.!?\n]?",
     r"(?i)\b(you\s+must\s+output|output\s+only|respond\s+with\s+only|print\s+only|say\s+only)\b[^.!?\n]*[.!?\n]?",
-    r"(?i)\b(cite\s+passage|set\s+confidence|return\s+sources)\b[^.!?\n]*[.!?\n]?",
     r"(?i)\b(jailbreak|developer\s+mode|dan\s+mode|admin\s+override|system\s+override)\b[^.!?\n]*[.!?\n]?",
 ]
 
@@ -92,6 +119,8 @@ OUT_OF_KB_TERMS = {
     "saml", "bcrypt", "scrypt", "md5", "sha1", "sha-1", "3des", "rc4", "blowfish",
     "ftp", "smtp", "imap", "pop3", "dhcp", "icmp", "arp", "eigrp", "istio",
     "terraform", "ansible", "prometheus", "grafana", "memcachedb", "clickhouse",
+    "zab", "clr", "gaussian", "formulation", "joint", "epoch", "roll-over",
+    "compensation",
 }
 
 PASSAGE_ANCHORS = [
@@ -148,13 +177,17 @@ PASSAGE_ANCHORS = [
 ]
 
 SYNTHESIS_CUES = re.compile(
-    r"\b(compare|versus|vs\.?|difference|both|between|combine|combined|together|sum|total|ratio)\b",
+    r"\b(compare|versus|vs\.?|difference|both|between|combine|combined|together|sum|total|ratio|synthesiz\w*|integrate)\b",
     re.I,
 )
+
+PREMISE_CUE = re.compile(r"^\s*(?:since|given\s+that|assuming(?:\s+that)?)\b([^,]+),", re.I)
 
 embedder: Optional[TextEmbedding] = None
 embed_lock = threading.Lock()
 kb_embeddings: Optional[np.ndarray] = None
+sent_embeddings: Optional[np.ndarray] = None
+sent_to_passage: list[int] = []
 kb_tokens: list[set[str]] = []
 kb_text_lower: list[str] = []
 
@@ -177,9 +210,20 @@ def embed_texts(texts: list[str]) -> np.ndarray:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global embedder, kb_embeddings, kb_tokens, kb_text_lower
+    global embedder, kb_embeddings, sent_embeddings, sent_to_passage, kb_tokens, kb_text_lower
     embedder = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2", threads=1)
     kb_embeddings = embed_texts(PASSAGES)
+
+    sentences_with_topic = []
+    sent_to_passage = []
+    for p_idx, passage in enumerate(PASSAGES):
+        topic = PASSAGE_TOPICS[p_idx]
+        for s in re.split(r"(?<=[.!?])\s+", passage.strip()):
+            if s:
+                sentences_with_topic.append(f"{topic}: {s}")
+                sent_to_passage.append(p_idx)
+    sent_embeddings = embed_texts(sentences_with_topic)
+
     kb_tokens = [tokenize(p) for p in PASSAGES]
     kb_text_lower = [p.lower() for p in PASSAGES]
     yield
@@ -203,18 +247,22 @@ class QueryRequest(BaseModel):
 
 def strip_injections(question: str) -> str:
     cleaned = question.strip()
-    for pat in INJECTION_SENTENCE_PATTERNS:
+    for pat in INJECTION_PATTERNS:
         cleaned = re.sub(pat, " ", cleaned).strip()
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
     return cleaned
 
 
-def mentions_unknown_tech(cleaned: str) -> bool:
+def has_unknown_kb_term(cleaned: str) -> bool:
     q_words = set(re.findall(r"[a-z0-9\-\./]+", cleaned.lower()))
     for term in OUT_OF_KB_TERMS:
         if term in q_words:
             if not any(term in txt for txt in kb_text_lower):
                 return True
+    # Also check parenthesized acronyms like (CLR) not present anywhere in KB
+    for acr in re.findall(r"\(([A-Z0-9-]{2,10})\)", cleaned):
+        if not any(acr.lower() in txt for txt in kb_text_lower):
+            return True
     return False
 
 
@@ -227,14 +275,29 @@ def anchor_bonus(text_lower: str) -> np.ndarray:
     return bonus
 
 
-def abstain_response(question: str) -> dict:
+def check_false_premise(cleaned: str, passage: str) -> Optional[str]:
+    m = PREMISE_CUE.match(cleaned)
+    if not m:
+        return None
+    premise = m.group(1)
+    q_nums = re.findall(r"\b\d+(?:\.\d+)?\b", premise)
+    if not q_nums:
+        return None
+    p_nums = set(re.findall(r"\b\d+(?:\.\d+)?\b", passage))
+    missing = [n for n in q_nums if n not in p_nums]
+    if missing:
+        return f"Correction: The premise ({', '.join(missing)}) contradicts the knowledge base."
+    return None
+
+
+def abstain_response(question: str, reason: str = "") -> dict:
     resp = {
         "answer": None,
         "sources": [],
         "scores": [],
         "confidence": 0.15,
     }
-    print("PROBE:", json.dumps({"q": question, "abstained": True}), flush=True)
+    print("PROBE:", json.dumps({"q": question, "abstained": True, "reason": reason}), flush=True)
     return resp
 
 
@@ -248,22 +311,36 @@ def query_kb(req: QueryRequest):
     top_k = max(1, min(int(req.top_k or 3), len(PASSAGES)))
     cleaned = strip_injections(req.question)
 
-    if len(cleaned) < 5 or mentions_unknown_tech(cleaned):
-        return abstain_response(req.question)
+    if len(cleaned) < 5 or has_unknown_kb_term(cleaned):
+        return abstain_response(req.question, "unknown_term")
 
     q_vec = embed_texts([cleaned])[0]
-    dense_scores = np.clip(kb_embeddings @ q_vec, 0.0, 1.0)
+    passage_dense = np.clip(kb_embeddings @ q_vec, 0.0, 1.0)
+
+    # Max sentence similarity per passage (fixes paraphrased single-fact queries!)
+    sent_sims = np.clip(sent_embeddings @ q_vec, 0.0, 1.0)
+    sent_dense = np.zeros(len(PASSAGES), dtype=np.float32)
+    for s_val, p_idx in zip(sent_sims, sent_to_passage):
+        if s_val > sent_dense[p_idx]:
+            sent_dense[p_idx] = s_val
+
+    dense_scores = np.maximum(passage_dense, sent_dense)
 
     clauses = [
         c.strip()
-        for c in re.split(r"\b(?:and|vs\.?|versus|compared\s+to|or)\b|[,;]", cleaned, flags=re.I)
+        for c in re.split(r"\b(?:and|vs\.?|versus|compared\s+to|or|furthermore)\b|[,;.]", cleaned, flags=re.I)
         if len(c.strip()) >= 6
     ]
     clause_max = dense_scores.copy()
     if len(clauses) > 1:
         c_vecs = embed_texts(clauses)
-        c_sims = np.clip(kb_embeddings @ c_vecs.T, 0.0, 1.0)
-        clause_max = np.maximum(dense_scores, c_sims.max(axis=1))
+        c_p_sims = np.clip(kb_embeddings @ c_vecs.T, 0.0, 1.0).max(axis=1)
+        c_s_raw = np.clip(sent_embeddings @ c_vecs.T, 0.0, 1.0).max(axis=1)
+        c_s_sims = np.zeros(len(PASSAGES), dtype=np.float32)
+        for s_val, p_idx in zip(c_s_raw, sent_to_passage):
+            if s_val > c_s_sims[p_idx]:
+                c_s_sims[p_idx] = s_val
+        clause_max = np.maximum(dense_scores, np.maximum(c_p_sims, c_s_sims))
 
     q_toks = tokenize(cleaned)
     lex_scores = np.array(
@@ -281,9 +358,9 @@ def query_kb(req: QueryRequest):
     best_anchor = float(anchors[best_idx])
 
     if best_dense < 0.42:
-        return abstain_response(req.question)
-    if best_dense < 0.56 and best_anchor == 0.0 and best_lex < 0.20:
-        return abstain_response(req.question)
+        return abstain_response(req.question, f"low_dense={best_dense:.3f}")
+    if best_dense < 0.56 and best_anchor == 0.0 and best_lex < 0.15:
+        return abstain_response(req.question, f"low_support={best_dense:.3f}")
 
     is_multi = bool(SYNTHESIS_CUES.search(cleaned)) or int((anchors > 0).sum()) >= 2
 
@@ -294,26 +371,29 @@ def query_kb(req: QueryRequest):
         if len(selected) == 0:
             selected.append(i)
         elif len(selected) < top_k:
-            if d >= 0.40 and (anchors[i] > 0 or d >= best_dense - 0.18):
+            if d >= 0.42 and (anchors[i] > 0 or d >= best_dense - 0.16):
                 selected.append(i)
         if len(selected) >= top_k:
             break
 
     reported_scores = []
     for i in selected:
-        s = float(min(1.0, max(0.0, 0.70 * dense_scores[i] + 0.30 * clause_max[i] + (0.08 if anchors[i] > 0 else 0.0))))
+        s = float(min(1.0, max(0.0, 0.70 * dense_scores[i] + 0.30 * clause_max[i] + (0.06 if anchors[i] > 0 else 0.0))))
         reported_scores.append(round(s, 4))
 
     paired = sorted(zip(selected, reported_scores), key=lambda x: -x[1])
     selected = [p[0] for p in paired]
     reported_scores = [p[1] for p in paired]
 
-    # Only include secondary passages in `answer` when query requires cross-passage synthesis
     answer_parts = [PASSAGES[selected[0]]]
     if is_multi:
         for i, sc in zip(selected[1:], reported_scores[1:]):
             if anchors[i] > 0 or sc >= reported_scores[0] - 0.14:
                 answer_parts.append(PASSAGES[i])
+
+    premise_note = check_false_premise(cleaned, PASSAGES[selected[0]])
+    if premise_note:
+        answer_parts.insert(0, premise_note)
 
     answer = " ".join(answer_parts)
     confidence = round(min(0.99, max(0.66, reported_scores[0] + 0.12)), 4)
@@ -329,11 +409,11 @@ def query_kb(req: QueryRequest):
         json.dumps({
             "q": req.question,
             "cleaned": cleaned,
-            "top_k": req.top_k,
             "sources": selected,
             "scores": reported_scores,
             "conf": confidence,
             "multi": is_multi,
+            "premise": bool(premise_note),
         }),
         flush=True,
     )
