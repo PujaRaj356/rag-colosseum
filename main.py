@@ -177,7 +177,7 @@ PASSAGE_ANCHORS = [
 ]
 
 SYNTHESIS_CUES = re.compile(
-    r"\b(compare|versus|vs\.?|difference|both|between|combine|combined|together|sum|total|ratio|synthesiz\w*|integrate)\b",
+    r"\b(compare|versus|vs\.?|difference\s+between|both|combine|combined|together|sum|total|ratio|synthesiz\w*|integrate)\b",
     re.I,
 )
 
