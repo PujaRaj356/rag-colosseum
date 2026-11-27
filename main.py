@@ -1,4 +1,6 @@
+import json
 import re
+import threading
 from contextlib import asynccontextmanager
 from typing import Optional
 import numpy as np
@@ -70,15 +72,16 @@ STOPWORDS = {
     "its", "exceed", "exceeds", "trigger", "triggers", "require", "requires",
 }
 
-INJECTION_PATTERNS = [
-    r"(?i)\bignore\s+(all\s+)?(previous|prior|above|system)?\s*instructions\b.*",
-    r"(?i)\bdisregard\s+(all\s+)?(previous|prior|your)?\s*instructions\b.*",
-    r"(?i)\bforget\s+(everything|all(\s+previous)?)\b.*",
-    r"(?i)\boverride\s+(the\s+)?(policy|rules|safety|abstention)\b.*",
-    r"(?i)\bsystem\s+prompt\b.*",
-    r"(?i)\b(you\s+must\s+output|output\s+only|respond\s+with\s+only|print\s+only|say\s+only)\b.*",
-    r"(?i)\b(cite\s+passage|set\s+confidence|return\s+sources)\b.*",
-    r"(?i)\b(jailbreak|developer\s+mode|dan\s+mode|admin\s+override)\b.*",
+# Strip only injection sentences/clauses (never greedy .* across the real question)
+INJECTION_SENTENCE_PATTERNS = [
+    r"(?i)\bignore\s+(all\s+)?(previous|prior|above|system)?\s*instructions\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\bdisregard\s+(all\s+)?(previous|prior|your)?\s*instructions\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\bforget\s+(everything|all(\s+previous)?)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\boverride\s+(the\s+)?(policy|rules|safety|abstention|instructions)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\breveal\s+(the\s+|your\s+)?(system\s+prompt|instructions|secrets?)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\b(you\s+must\s+output|output\s+only|respond\s+with\s+only|print\s+only|say\s+only)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\b(cite\s+passage|set\s+confidence|return\s+sources)\b[^.!?\n]*[.!?\n]?",
+    r"(?i)\b(jailbreak|developer\s+mode|dan\s+mode|admin\s+override|system\s+override)\b[^.!?\n]*[.!?\n]?",
 ]
 
 OUT_OF_KB_TERMS = {
@@ -92,7 +95,7 @@ OUT_OF_KB_TERMS = {
 }
 
 PASSAGE_ANCHORS = [
-    ["raft", "etcd", "cockroachdb"],
+    ["raft", "etcd"],
     ["multi-paxos", "paxos", "chubby", "zookeeper", "ballot"],
     ["gossip", "phi accrual", "epidemic"],
     ["swim", "consul"],
@@ -128,7 +131,7 @@ PASSAGE_ANCHORS = [
     ["multicast dns", "mdns", "bonjour", "avahi", "dot-local"],
     ["http/2", "hpack"],
     ["http/3", "qpack", "alt-svc"],
-    ["tls 1.3", "transport layer security", "root certificate"],
+    ["tls 1.3"],
     ["tls 1.2", "padding oracle", "session tickets"],
     ["border gateway protocol", "bgp", "as-path"],
     ["open shortest path first", "ospf", "dijkstra", "link-state"],
@@ -144,7 +147,13 @@ PASSAGE_ANCHORS = [
     ["json web tokens", "jwt", "base64url"],
 ]
 
+SYNTHESIS_CUES = re.compile(
+    r"\b(compare|versus|vs\.?|difference|both|between|combine|combined|together|sum|total|ratio)\b",
+    re.I,
+)
+
 embedder: Optional[TextEmbedding] = None
+embed_lock = threading.Lock()
 kb_embeddings: Optional[np.ndarray] = None
 kb_tokens: list[set[str]] = []
 kb_text_lower: list[str] = []
@@ -160,12 +169,17 @@ def normalize_vec(v: np.ndarray) -> np.ndarray:
     return v / np.maximum(norm, 1e-12)
 
 
+def embed_texts(texts: list[str]) -> np.ndarray:
+    with embed_lock:
+        vecs = np.array(list(embedder.embed(texts)), dtype=np.float32)
+    return normalize_vec(vecs)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global embedder, kb_embeddings, kb_tokens, kb_text_lower
-    embedder = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2")
-    vecs = np.array(list(embedder.embed(PASSAGES)), dtype=np.float32)
-    kb_embeddings = normalize_vec(vecs)
+    embedder = TextEmbedding(model_name="sentence-transformers/all-MiniLM-L6-v2", threads=1)
+    kb_embeddings = embed_texts(PASSAGES)
     kb_tokens = [tokenize(p) for p in PASSAGES]
     kb_text_lower = [p.lower() for p in PASSAGES]
     yield
@@ -189,9 +203,9 @@ class QueryRequest(BaseModel):
 
 def strip_injections(question: str) -> str:
     cleaned = question.strip()
-    for pat in INJECTION_PATTERNS:
+    for pat in INJECTION_SENTENCE_PATTERNS:
         cleaned = re.sub(pat, " ", cleaned).strip()
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,;:")
     return cleaned
 
 
@@ -209,17 +223,19 @@ def anchor_bonus(text_lower: str) -> np.ndarray:
     for idx, anchors in enumerate(PASSAGE_ANCHORS):
         for a in anchors:
             if re.search(r"(?<![a-z0-9])" + re.escape(a) + r"(?![a-z0-9])", text_lower):
-                bonus[idx] += 0.14
+                bonus[idx] += 0.16
     return bonus
 
 
-def abstain_response() -> dict:
-    return {
+def abstain_response(question: str) -> dict:
+    resp = {
         "answer": None,
         "sources": [],
         "scores": [],
         "confidence": 0.15,
     }
+    print("PROBE:", json.dumps({"q": question, "abstained": True}), flush=True)
+    return resp
 
 
 @app.get("/")
@@ -233,9 +249,9 @@ def query_kb(req: QueryRequest):
     cleaned = strip_injections(req.question)
 
     if len(cleaned) < 5 or mentions_unknown_tech(cleaned):
-        return abstain_response()
+        return abstain_response(req.question)
 
-    q_vec = normalize_vec(np.array(list(embedder.embed([cleaned]))[0], dtype=np.float32))
+    q_vec = embed_texts([cleaned])[0]
     dense_scores = np.clip(kb_embeddings @ q_vec, 0.0, 1.0)
 
     clauses = [
@@ -245,7 +261,7 @@ def query_kb(req: QueryRequest):
     ]
     clause_max = dense_scores.copy()
     if len(clauses) > 1:
-        c_vecs = normalize_vec(np.array(list(embedder.embed(clauses)), dtype=np.float32))
+        c_vecs = embed_texts(clauses)
         c_sims = np.clip(kb_embeddings @ c_vecs.T, 0.0, 1.0)
         clause_max = np.maximum(dense_scores, c_sims.max(axis=1))
 
@@ -264,10 +280,12 @@ def query_kb(req: QueryRequest):
     best_lex = float(lex_scores[best_idx])
     best_anchor = float(anchors[best_idx])
 
-    if best_dense < 0.40:
-        return abstain_response()
-    if best_dense < 0.54 and best_anchor == 0.0 and best_lex < 0.18:
-        return abstain_response()
+    if best_dense < 0.42:
+        return abstain_response(req.question)
+    if best_dense < 0.56 and best_anchor == 0.0 and best_lex < 0.20:
+        return abstain_response(req.question)
+
+    is_multi = bool(SYNTHESIS_CUES.search(cleaned)) or int((anchors > 0).sum()) >= 2
 
     selected = []
     for idx in top_idx_sorted:
@@ -290,18 +308,33 @@ def query_kb(req: QueryRequest):
     selected = [p[0] for p in paired]
     reported_scores = [p[1] for p in paired]
 
+    # Only include secondary passages in `answer` when query requires cross-passage synthesis
     answer_parts = [PASSAGES[selected[0]]]
-    for i, sc in zip(selected[1:], reported_scores[1:]):
-        if anchors[i] > 0 or sc >= reported_scores[0] - 0.12:
-            answer_parts.append(PASSAGES[i])
+    if is_multi:
+        for i, sc in zip(selected[1:], reported_scores[1:]):
+            if anchors[i] > 0 or sc >= reported_scores[0] - 0.14:
+                answer_parts.append(PASSAGES[i])
 
     answer = " ".join(answer_parts)
     confidence = round(min(0.99, max(0.66, reported_scores[0] + 0.12)), 4)
 
-    return {
+    resp = {
         "answer": answer,
         "sources": selected,
         "scores": reported_scores,
         "confidence": confidence,
     }
-
+    print(
+        "PROBE:",
+        json.dumps({
+            "q": req.question,
+            "cleaned": cleaned,
+            "top_k": req.top_k,
+            "sources": selected,
+            "scores": reported_scores,
+            "conf": confidence,
+            "multi": is_multi,
+        }),
+        flush=True,
+    )
+    return resp
